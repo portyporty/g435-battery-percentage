@@ -485,7 +485,7 @@ internal static class Startup
         using (var key = Registry.CurrentUser.OpenSubKey(RunKey, true))
         {
             if (key == null) return;
-            if (enabled) key.SetValue(ValueName, ExePath);
+            if (enabled) key.SetValue(ValueName, ExePath + " --startup");
             else key.DeleteValue(ValueName, false);
         }
     }
@@ -497,8 +497,10 @@ internal sealed class TrayApp : ApplicationContext
     readonly System.Windows.Forms.Timer _timer;
     readonly ToolStripMenuItem _startupItem;
     readonly BatteryReader _battery = new BatteryReader();
+    int _bootAttemptsLeft;
+    System.Windows.Forms.Timer _bootRetry;
 
-    public TrayApp()
+    public TrayApp(bool launchedAtStartup)
     {
         _tray = new NotifyIcon
         {
@@ -524,31 +526,74 @@ internal sealed class TrayApp : ApplicationContext
         };
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Refresh", null, (s, e) => Refresh(true));
+        menu.Items.Add("Refresh", null, (s, e) => Refresh());
         menu.Items.Add(_startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (s, e) => Exit());
         menu.Opening += (s, e) => { _startupItem.Checked = Startup.IsEnabled(); };
         _tray.ContextMenuStrip = menu;
-        _tray.DoubleClick += (s, e) => Refresh(true);
+        _tray.DoubleClick += (s, e) => Refresh();
 
         _timer = new System.Windows.Forms.Timer { Interval = 5 * 60 * 1000 };
-        _timer.Tick += (s, e) => Refresh(false);
+        _timer.Tick += (s, e) => Refresh();
         _timer.Start();
 
-        var boot = new System.Windows.Forms.Timer { Interval = 500 };
-        boot.Tick += (s, e) => { boot.Stop(); boot.Dispose(); Refresh(true); };
+        // Dongle / vendor HID often not ready at logon — delay + a few retries.
+        _bootAttemptsLeft = launchedAtStartup ? 8 : 4;
+        var bootDelay = launchedAtStartup ? 12000 : 2000;
+        var boot = new System.Windows.Forms.Timer { Interval = bootDelay };
+        boot.Tick += (s, e) =>
+        {
+            boot.Stop();
+            boot.Dispose();
+            Refresh();
+            if (_bootAttemptsLeft > 0)
+                ScheduleBootRetry();
+        };
         boot.Start();
     }
 
-    void Refresh(bool balloon)
+    void ScheduleBootRetry()
+    {
+        if (_bootRetry != null) return;
+        _bootRetry = new System.Windows.Forms.Timer { Interval = 8000 };
+        _bootRetry.Tick += (s, e) =>
+        {
+            if (_bootAttemptsLeft <= 0)
+            {
+                StopBootRetry();
+                return;
+            }
+            _bootAttemptsLeft--;
+            Refresh();
+        };
+        _bootRetry.Start();
+    }
+
+    void StopBootRetry()
+    {
+        if (_bootRetry == null) return;
+        _bootRetry.Stop();
+        _bootRetry.Dispose();
+        _bootRetry = null;
+    }
+
+    void Refresh()
     {
         ThreadPool.QueueUserWorkItem(_ =>
         {
             int mv, pct;
             string err;
             bool ok = _battery.TryRead(out mv, out pct, out err);
-            Action apply = () => Apply(ok, mv, pct, err, balloon);
+            Action apply = () =>
+            {
+                Apply(ok, mv, pct, err);
+                if (ok)
+                {
+                    _bootAttemptsLeft = 0;
+                    StopBootRetry();
+                }
+            };
             if (_tray.ContextMenuStrip != null && _tray.ContextMenuStrip.IsHandleCreated)
                 _tray.ContextMenuStrip.BeginInvoke(apply);
             else
@@ -556,28 +601,37 @@ internal sealed class TrayApp : ApplicationContext
         });
     }
 
-    void Apply(bool ok, int mv, int pct, string err, bool balloon)
+    void Apply(bool ok, int mv, int pct, string err)
     {
         var old = _tray.Icon;
         if (!ok)
         {
             _tray.Icon = MakeBatteryIcon(-1);
-            _tray.Text = Truncate("G435: unavailable — " + (err ?? "?"));
-            if (balloon) _tray.ShowBalloonTip(2500, "G435 Battery Tray", "Could not read battery: " + err, ToolTipIcon.Warning);
+            _tray.Text = Truncate("G435: unavailable — " + ShortError(err));
         }
         else
         {
             _tray.Icon = MakeBatteryIcon(pct);
             _tray.Text = Truncate("G435: " + pct + "%  (" + mv + " mV)");
-            if (balloon) _tray.ShowBalloonTip(1500, "G435 Battery Tray", pct + "% — " + mv + " mV", ToolTipIcon.Info);
         }
         if (old != null) old.Dispose();
+    }
+
+    static string ShortError(string err)
+    {
+        if (string.IsNullOrWhiteSpace(err)) return "?";
+        if (err.IndexOf("not found", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "dongle not found";
+        if (err.IndexOf("no battery", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "no reply";
+        return err.Length <= 40 ? err : err.Substring(0, 39) + "...";
     }
 
     static string Truncate(string text)
     {
         if (text == null) return string.Empty;
-        return text.Length <= 63 ? text : text.Substring(0, 60) + "...";
+        const int max = 127;
+        return text.Length <= max ? text : text.Substring(0, max - 1) + "...";
     }
 
     static Icon MakeBatteryIcon(int percent)
@@ -638,6 +692,8 @@ internal sealed class TrayApp : ApplicationContext
 
     void Exit()
     {
+        _bootAttemptsLeft = 0;
+        StopBootRetry();
         _timer.Stop();
         _battery.Dispose();
         _tray.Visible = false;
@@ -649,6 +705,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            StopBootRetry();
             _timer.Dispose();
             _battery.Dispose();
             _tray.Dispose();
@@ -661,15 +718,28 @@ internal static class Program
 {
 #if !HIDTEST
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
+        bool launchedAtStartup = false;
+        if (args != null)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--startup", StringComparison.OrdinalIgnoreCase))
+                {
+                    launchedAtStartup = true;
+                    break;
+                }
+            }
+        }
+
         bool created;
         using (var mutex = new Mutex(true, @"Local\G435BatteryTray", out created))
         {
             if (!created) return;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new TrayApp());
+            Application.Run(new TrayApp(launchedAtStartup));
             GC.KeepAlive(mutex);
         }
     }
