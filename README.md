@@ -75,7 +75,3 @@ No third-party binaries are shipped. Protocol details were learned for interoper
 ## Disclaimer
 
 Provided **as-is**, without warranty. Use at your own risk. If your vendor asks you not to use unofficial tools with your hardware, follow their guidance.
-
-
-
-
